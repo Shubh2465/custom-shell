@@ -1,3 +1,4 @@
+
 #include <iostream>
 #include <unistd.h>
 #include <sys/wait.h>
@@ -8,6 +9,12 @@
 #include <fcntl.h>
 
 using namespace std;
+
+struct Redirection {
+    string pathname;
+    int flags;
+    int target_fd;
+};
 
 int main() {
     string input;
@@ -90,18 +97,18 @@ int main() {
             continue;
         }
 
-        // 4. Parse output redirection
-        bool IO = false;
+        // 4. Parse redirections
+        vector<Redirection> redirections;
         bool valid = true;
-        bool append = false;
-        bool input_redirection=false;
-        bool error=false;
-        string pathname;
 
-        for (size_t i = 0; i < tokens.size(); i++) {
+        for (size_t i = 0; i < tokens.size();) {
 
-            if (tokens[i] == ">" || tokens[i] == ">>" || tokens[i]=="<"||tokens[i]=="2>") {
+            if (tokens[i] == ">" ||
+                tokens[i] == ">>" ||
+                tokens[i] == "<" ||
+                tokens[i] == "2>") {
 
+                // Validate filename
                 if (i + 1 >= tokens.size()) {
                     cerr << "syntax error: expected filename after '"
                          << tokens[i] << "'\n";
@@ -110,16 +117,41 @@ int main() {
                     break;
                 }
 
-                IO = true;
-                append = (tokens[i] == ">>");
-                input_redirection=(tokens[i]=="<");
-                error=(tokens[i]=="2>");
-                pathname = tokens[i + 1];
+                int flags;
+                int target_fd;
 
+                if (tokens[i] == "<") {
+                    flags = O_RDONLY;
+                    target_fd = STDIN_FILENO;
+                }
+                else if (tokens[i] == ">>") {
+                    flags = O_WRONLY | O_CREAT | O_APPEND;
+                    target_fd = STDOUT_FILENO;
+                }
+                else if (tokens[i] == "2>") {
+                    flags = O_WRONLY | O_CREAT | O_TRUNC;
+                    target_fd = STDERR_FILENO;
+                }
+                else {
+                    flags = O_WRONLY | O_CREAT | O_TRUNC;
+                    target_fd = STDOUT_FILENO;
+                }
+
+                string pathname = tokens[i + 1];
+
+                // Store redirection in original order
+                redirections.push_back({
+                    pathname,
+                    flags,
+                    target_fd
+                });
+
+                // Remove operator and filename
                 tokens.erase(tokens.begin() + i,
                              tokens.begin() + i + 2);
-
-                break;
+            }
+            else {
+                i++;
             }
         }
 
@@ -145,40 +177,27 @@ int main() {
 
         if (pid == 0) {
 
-            // Configure output redirection
-            if (IO) {
-                int flags;
-                int redirect_fd=(input_redirection)?STDIN_FILENO:((error)?STDERR_FILENO:STDOUT_FILENO);
-                if (input_redirection) {
-              flags = O_RDONLY;
-               }
-                 else {
-                   flags = O_WRONLY | O_CREAT;
+            // Apply all redirections sequentially
+            for (const auto& re : redirections) {
 
-                    if (append)
-                    flags |= O_APPEND;
-                      else
-                   flags |= O_TRUNC;
-                 }
-
-                int fd = open(pathname.c_str(), flags, 0644);
+                int fd = open(re.pathname.c_str(),
+                              re.flags, 0644);
 
                 if (fd == -1) {
                     perror("open");
                     _exit(1);
                 }
-                
-                if (dup2(fd, redirect_fd) == -1) {
+
+                if (dup2(fd, re.target_fd) == -1) {
                     perror("dup2");
                     _exit(1);
                 }
 
-                if ((fd != redirect_fd) && close(fd) == -1) {
+                if (fd != re.target_fd && close(fd) == -1) {
                     perror("close");
                     _exit(1);
                 }
             }
-            
 
             // Execute external command
             execvp(args[0], args.data());
@@ -198,3 +217,4 @@ int main() {
 
     return 0;
 }
+
