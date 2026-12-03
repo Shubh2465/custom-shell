@@ -95,11 +95,12 @@ int main() {
         bool valid = true;
         bool append = false;
         bool input_redirection=false;
+        bool error=false;
         string pathname;
 
         for (size_t i = 0; i < tokens.size(); i++) {
 
-            if (tokens[i] == ">" || tokens[i] == ">>" || tokens[i]=="<") {
+            if (tokens[i] == ">" || tokens[i] == ">>" || tokens[i]=="<"||tokens[i]=="2>") {
 
                 if (i + 1 >= tokens.size()) {
                     cerr << "syntax error: expected filename after '"
@@ -112,6 +113,7 @@ int main() {
                 IO = true;
                 append = (tokens[i] == ">>");
                 input_redirection=(tokens[i]=="<");
+                error=(tokens[i]=="2>");
                 pathname = tokens[i + 1];
 
                 tokens.erase(tokens.begin() + i,
@@ -146,7 +148,7 @@ int main() {
             // Configure output redirection
             if (IO) {
                 int flags;
-                int redirect_fd=(input_redirection)?STDIN_FILENO:STDOUT_FILENO;
+                int redirect_fd=(input_redirection)?STDIN_FILENO:((error)?STDERR_FILENO:STDOUT_FILENO);
                 if (input_redirection) {
               flags = O_RDONLY;
                }
