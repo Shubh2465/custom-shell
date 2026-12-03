@@ -94,12 +94,12 @@ int main() {
         bool IO = false;
         bool valid = true;
         bool append = false;
-
+        bool input_redirection=false;
         string pathname;
 
         for (size_t i = 0; i < tokens.size(); i++) {
 
-            if (tokens[i] == ">" || tokens[i] == ">>") {
+            if (tokens[i] == ">" || tokens[i] == ">>" || tokens[i]=="<") {
 
                 if (i + 1 >= tokens.size()) {
                     cerr << "syntax error: expected filename after '"
@@ -111,6 +111,7 @@ int main() {
 
                 IO = true;
                 append = (tokens[i] == ">>");
+                input_redirection=(tokens[i]=="<");
                 pathname = tokens[i + 1];
 
                 tokens.erase(tokens.begin() + i,
@@ -144,13 +145,19 @@ int main() {
 
             // Configure output redirection
             if (IO) {
+                int flags;
+                int redirect_fd=(input_redirection)?STDIN_FILENO:STDOUT_FILENO;
+                if (input_redirection) {
+              flags = O_RDONLY;
+               }
+                 else {
+                   flags = O_WRONLY | O_CREAT;
 
-                int flags = O_WRONLY | O_CREAT;
-
-                if (append)
+                    if (append)
                     flags |= O_APPEND;
-                else
-                    flags |= O_TRUNC;
+                      else
+                   flags |= O_TRUNC;
+                 }
 
                 int fd = open(pathname.c_str(), flags, 0644);
 
@@ -158,17 +165,18 @@ int main() {
                     perror("open");
                     _exit(1);
                 }
-
-                if (dup2(fd, STDOUT_FILENO) == -1) {
+                
+                if (dup2(fd, redirect_fd) == -1) {
                     perror("dup2");
                     _exit(1);
                 }
 
-                if (fd != STDOUT_FILENO && close(fd) == -1) {
+                if ((fd != redirect_fd) && close(fd) == -1) {
                     perror("close");
                     _exit(1);
                 }
             }
+            
 
             // Execute external command
             execvp(args[0], args.data());
