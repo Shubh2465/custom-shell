@@ -7,6 +7,8 @@
 #include <cstdlib>
 #include <cstdio>
 #include <fcntl.h>
+#include <cerrno>
+#include <signal.h>
 
 using namespace std;
 
@@ -58,12 +60,188 @@ int main() {
         if (tokens.empty())
             continue;
 
-        // 3. Handle built-in commands
+        // 3. Detect and parse pipeline
+        vector<string> left;
+        vector<string> right;
+
+        bool p = false;
+        bool valid = true;
+
+        for (const auto& s : tokens) {
+
+            if (s == "|") {
+
+                if (p) {
+                    cerr << "Multiple pipes not supported yet\n";
+                    valid = false;
+                    break;
+                }
+
+                p = true;
+                continue;
+            }
+
+            if (p)
+                right.push_back(s);
+            else
+                left.push_back(s);
+        }
+
+        if (!valid)
+            continue;
+
+        // 4. Execute pipeline
+        if (p) {
+
+            if (left.empty()) {
+                cerr << "Missing left command\n";
+                continue;
+            }
+
+            if (right.empty()) {
+                cerr << "Missing right command\n";
+                continue;
+            }
+
+            // Reject redirection inside pipelines for now
+            for (const auto& s : tokens) {
+
+                if (s == ">" || s == ">>" ||
+                    s == "<" || s == "2>") {
+
+                    cerr << "Redirection with pipes not supported yet\n";
+                    valid = false;
+                    break;
+                }
+            }
+
+            if (!valid)
+                continue;
+
+            // Reject built-in commands inside pipelines
+            if (left[0] == "cd" || left[0] == "exit" ||
+                left[0] == "pwd" || left[0] == "help" ||
+                right[0] == "cd" || right[0] == "exit" ||
+                right[0] == "pwd" || right[0] == "help") {
+
+                cerr << "Built-ins in pipes not supported yet\n";
+                continue;
+            }
+
+            // Prepare arguments
+            vector<char*> left_args;
+            vector<char*> right_args;
+
+            for (auto& str : left) {
+                left_args.push_back(&str[0]);
+            }
+
+            left_args.push_back(nullptr);
+
+            for (auto& str : right) {
+                right_args.push_back(&str[0]);
+            }
+
+            right_args.push_back(nullptr);
+
+            // Create pipe
+            int pipefd[2];
+
+            if (pipe(pipefd) == -1) {
+                perror("pipe");
+                continue;
+            }
+
+            // Create first child
+            pid_t pid1 = fork();
+
+            if (pid1 == -1) {
+                perror("fork");
+
+                close(pipefd[0]);
+                close(pipefd[1]);
+
+                continue;
+            }
+
+            if (pid1 == 0) {
+
+                // Redirect stdout to pipe write end
+                if (dup2(pipefd[1], STDOUT_FILENO) == -1) {
+                    perror("dup2");
+                    _exit(1);
+                }
+
+                // Close original pipe descriptors
+                close(pipefd[0]);
+                close(pipefd[1]);
+
+                // Execute left command
+                execvp(left_args[0], left_args.data());
+
+                perror("execvp");
+                _exit(1);
+            }
+
+            // Create second child
+            pid_t pid2 = fork();
+
+            if (pid2 == -1) {
+                perror("fork");
+
+                close(pipefd[0]);
+                close(pipefd[1]);
+
+                // Terminate and reap first child
+                kill(pid1, SIGKILL);
+
+                while (waitpid(pid1, nullptr, 0) == -1 &&
+                       errno == EINTR) {}
+
+                continue;
+            }
+
+            if (pid2 == 0) {
+
+                // Redirect stdin to pipe read end
+                if (dup2(pipefd[0], STDIN_FILENO) == -1) {
+                    perror("dup2");
+                    _exit(1);
+                }
+
+                // Close original pipe descriptors
+                close(pipefd[0]);
+                close(pipefd[1]);
+
+                // Execute right command
+                execvp(right_args[0], right_args.data());
+
+                perror("execvp");
+                _exit(1);
+            }
+
+            // Parent closes both pipe descriptors
+            close(pipefd[0]);
+            close(pipefd[1]);
+
+            // Wait for both children
+            while (waitpid(pid1, nullptr, 0) == -1 &&
+                   errno == EINTR) {}
+
+            while (waitpid(pid2, nullptr, 0) == -1 &&
+                   errno == EINTR) {}
+
+            // Return to shell prompt
+            continue;
+        }
+
+        // 5. Handle built-in commands
         if (tokens[0] == "exit") {
             break;
         }
 
         if (tokens[0] == "cd") {
+
             if (tokens.size() < 2) {
                 cerr << "cd: missing arguments\n";
             }
@@ -97,9 +275,8 @@ int main() {
             continue;
         }
 
-        // 4. Parse redirections
+        // 6. Parse redirections
         vector<Redirection> redirections;
-        bool valid = true;
 
         for (size_t i = 0; i < tokens.size();) {
 
@@ -139,14 +316,12 @@ int main() {
 
                 string pathname = tokens[i + 1];
 
-                // Store redirection in original order
                 redirections.push_back({
                     pathname,
                     flags,
                     target_fd
                 });
 
-                // Remove operator and filename
                 tokens.erase(tokens.begin() + i,
                              tokens.begin() + i + 2);
             }
@@ -163,7 +338,7 @@ int main() {
             continue;
         }
 
-        // 5. Prepare arguments for execvp()
+        // 7. Prepare arguments for execvp()
         vector<char*> args;
 
         for (auto& str : tokens) {
@@ -172,12 +347,12 @@ int main() {
 
         args.push_back(nullptr);
 
-        // 6. Create child process
+        // 8. Execute normal external command
         pid_t pid = fork();
 
         if (pid == 0) {
 
-            // Apply all redirections sequentially
+            // Apply redirections sequentially
             for (const auto& re : redirections) {
 
                 int fd = open(re.pathname.c_str(),
@@ -199,7 +374,6 @@ int main() {
                 }
             }
 
-            // Execute external command
             execvp(args[0], args.data());
 
             perror("execvp");
@@ -207,8 +381,8 @@ int main() {
         }
         else if (pid > 0) {
 
-            // Parent waits for child
-            wait(nullptr);
+            while (waitpid(pid, nullptr, 0) == -1 &&
+                   errno == EINTR) {}
         }
         else {
             perror("fork");
