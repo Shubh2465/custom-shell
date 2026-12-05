@@ -10,6 +10,7 @@
 #include <cerrno>
 #include <signal.h>
 #include <array>
+#include <string>
 
 using namespace std;
 
@@ -17,6 +18,11 @@ struct Redirection {
     string pathname;
     int flags;
     int target_fd;
+};
+
+struct Command {
+    vector<string> args;
+    vector<Redirection> redirections;
 };
 
 int main() {
@@ -61,239 +67,42 @@ int main() {
         if (tokens.empty())
             continue;
 
-        // 3. Parse pipeline
-        vector<vector<string>> commands;
-        vector<string> current_command;
+        // 3. Parse commands and redirections
+        vector<Command> commands;
+        Command current_command;
         bool valid = true;
-
-        for (const auto& s : tokens) {
-
-            if (s == "|") {
-
-                if (!current_command.empty()) {
-                    commands.push_back(current_command);
-                    current_command.clear();
-                }
-                else {
-                    cerr << "Missing command\n";
-                    valid = false;
-                    break;
-                }
-            }
-            else {
-                current_command.push_back(s);
-            }
-        }
-
-        if (!valid)
-            continue;
-
-        if (current_command.empty()) {
-            cerr << "Missing command\n";
-            continue;
-        }
-
-        // Push final command
-        commands.push_back(current_command);
-
-        int n = commands.size();
-
-        // 4. Execute pipeline
-        if (n > 1) {
-
-            // Reject redirections inside pipelines for now
-            for (const auto& s : tokens) {
-                if (s == ">" || s == ">>" ||
-                    s == "<" || s == "2>") {
-
-                    cerr << "Redirection with pipes not supported yet\n";
-                    valid = false;
-                    break;
-                }
-            }
-
-            if (!valid)
-                continue;
-
-            // Reject built-ins inside pipelines
-            for (const auto& cmd : commands) {
-                if (cmd[0] == "cd" ||
-                    cmd[0] == "pwd" ||
-                    cmd[0] == "help" ||
-                    cmd[0] == "exit") {
-
-                    cerr << "Built-ins in pipes not supported yet\n";
-                    valid = false;
-                    break;
-                }
-            }
-
-            if (!valid)
-                continue;
-
-            // Create N-1 pipes
-            vector<array<int, 2>> pipes(n - 1);
-            vector<pid_t> pids;
-
-            pids.reserve(n);
-
-            for (int i = 0; i < n - 1; i++) {
-
-                if (pipe(pipes[i].data()) == -1) {
-                    perror("pipe");
-
-                    // Close previously created pipes
-                    for (int j = 0; j < i; j++) {
-                        close(pipes[j][0]);
-                        close(pipes[j][1]);
-                    }
-
-                    valid = false;
-                    break;
-                }
-            }
-
-            if (!valid)
-                continue;
-
-            // Create N child processes
-            for (int i = 0; i < n; i++) {
-
-                pid_t pid = fork();
-
-                if (pid == 0) {
-
-                    // Redirect stdin from previous pipe
-                    if (i > 0) {
-                        if (dup2(pipes[i - 1][0],
-                                 STDIN_FILENO) == -1) {
-
-                            perror("dup2");
-                            _exit(1);
-                        }
-                    }
-
-                    // Redirect stdout to current pipe
-                    if (i < n - 1) {
-                        if (dup2(pipes[i][1],
-                                 STDOUT_FILENO) == -1) {
-
-                            perror("dup2");
-                            _exit(1);
-                        }
-                    }
-
-                    // Close all original pipe descriptors
-                    for (int j = 0; j < n - 1; j++) {
-                        close(pipes[j][0]);
-                        close(pipes[j][1]);
-                    }
-
-                    // Prepare arguments for current command
-                    vector<char*> args;
-
-                    for (auto& str : commands[i]) {
-                        args.push_back(&str[0]);
-                    }
-
-                    args.push_back(nullptr);
-
-                    // Execute current command
-                    execvp(args[0], args.data());
-
-                    perror("execvp");
-                    _exit(1);
-                }
-                else if (pid > 0) {
-
-                    // Store child PID
-                    pids.push_back(pid);
-                }
-                else {
-                    perror("fork");
-                    valid = false;
-                    break;
-                }
-            }
-
-            // Parent closes all pipe descriptors
-            for (int j = 0; j < n - 1; j++) {
-                close(pipes[j][0]);
-                close(pipes[j][1]);
-            }
-
-            // Handle partial fork failure
-            if (!valid) {
-                for (pid_t pid : pids) {
-                    kill(pid, SIGKILL);
-                }
-            }
-
-            // Wait for all created children
-            for (pid_t pid : pids) {
-                while (waitpid(pid, nullptr, 0) == -1 &&
-                       errno == EINTR) {}
-            }
-
-            // Return to shell prompt
-            continue;
-        }
-
-        // 5. Handle built-in commands
-        if (tokens[0] == "exit") {
-            break;
-        }
-
-        if (tokens[0] == "cd") {
-
-            if (tokens.size() < 2) {
-                cerr << "cd: missing arguments\n";
-            }
-            else if (chdir(tokens[1].c_str()) == -1) {
-                perror("cd");
-            }
-
-            continue;
-        }
-
-        if (tokens[0] == "pwd") {
-
-            char pwd[1024];
-
-            if (getcwd(pwd, sizeof(pwd)) == nullptr) {
-                perror("pwd");
-            }
-            else {
-                cout << pwd << endl;
-            }
-
-            continue;
-        }
-
-        if (tokens[0] == "help") {
-
-            cout << "Built-in commands:\n";
-            cout << "cd <directory> - Change directory\n";
-            cout << "pwd - Print working directory\n";
-            cout << "help - Display available commands\n";
-            cout << "exit - Exit shell\n";
-
-            continue;
-        }
-
-        // 6. Parse redirections
-        vector<Redirection> redirections;
 
         for (size_t i = 0; i < tokens.size();) {
 
-            if (tokens[i] == ">" ||
-                tokens[i] == ">>" ||
-                tokens[i] == "<" ||
-                tokens[i] == "2>") {
+            if (tokens[i] == "|") {
+
+                if (current_command.args.empty()) {
+                    cerr << "Syntax error: missing command\n";
+                    valid = false;
+                    break;
+                }
+
+                commands.push_back(current_command);
+
+                // Reset arguments and redirections
+                current_command = Command{};
+
+                i++;
+            }
+            else if (tokens[i] == ">" ||
+                     tokens[i] == ">>" ||
+                     tokens[i] == "<" ||
+                     tokens[i] == "2>") {
 
                 // Validate filename
-                if (i + 1 >= tokens.size()) {
-                    cerr << "syntax error: expected filename after '"
+                if (i + 1 >= tokens.size() ||
+                    tokens[i + 1] == "|" ||
+                    tokens[i + 1] == ">" ||
+                    tokens[i + 1] == ">>" ||
+                    tokens[i + 1] == "<" ||
+                    tokens[i + 1] == "2>") {
+
+                    cerr << "Syntax error: expected filename after '"
                          << tokens[i] << "'\n";
 
                     valid = false;
@@ -320,18 +129,18 @@ int main() {
                     target_fd = STDOUT_FILENO;
                 }
 
-                string pathname = tokens[i + 1];
-
-                redirections.push_back({
-                    pathname,
+                current_command.redirections.push_back({
+                    tokens[i + 1],
                     flags,
                     target_fd
                 });
 
-                tokens.erase(tokens.begin() + i,
-                             tokens.begin() + i + 2);
+                // Skip operator and filename
+                i += 2;
             }
             else {
+
+                current_command.args.push_back(tokens[i]);
                 i++;
             }
         }
@@ -339,59 +148,237 @@ int main() {
         if (!valid)
             continue;
 
-        if (tokens.empty()) {
-            cerr << "syntax error: missing command\n";
+        // Validate final command
+        if (current_command.args.empty()) {
+            cerr << "Syntax error: missing command\n";
             continue;
         }
 
-        // 7. Prepare arguments for execvp()
-        vector<char*> args;
+        commands.push_back(current_command);
 
-        for (auto& str : tokens) {
-            args.push_back(&str[0]);
-        }
+        int n = commands.size();
 
-        args.push_back(nullptr);
+        // 4. Validate built-in commands
+        for (const auto& cmd : commands) {
 
-        // 8. Execute normal external command
-        pid_t pid = fork();
+            const string& name = cmd.args[0];
 
-        if (pid == 0) {
+            if (name == "cd" ||
+                name == "pwd" ||
+                name == "help" ||
+                name == "exit") {
 
-            // Apply redirections sequentially
-            for (const auto& re : redirections) {
-
-                int fd = open(re.pathname.c_str(),
-                              re.flags, 0644);
-
-                if (fd == -1) {
-                    perror("open");
-                    _exit(1);
+                if (n > 1) {
+                    cerr << "Built-ins in pipelines not supported yet\n";
+                    valid = false;
+                    break;
                 }
 
-                if (dup2(fd, re.target_fd) == -1) {
-                    perror("dup2");
-                    _exit(1);
-                }
-
-                if (fd != re.target_fd && close(fd) == -1) {
-                    perror("close");
-                    _exit(1);
+                if (!cmd.redirections.empty()) {
+                    cerr << "Built-in redirection not supported yet\n";
+                    valid = false;
+                    break;
                 }
             }
-
-            execvp(args[0], args.data());
-
-            perror("execvp");
-            _exit(1);
         }
-        else if (pid > 0) {
 
-            while (waitpid(pid, nullptr, 0) == -1 &&
-                   errno == EINTR) {}
+        if (!valid)
+            continue;
+
+        // 5. Execute built-in commands in parent
+        if (n == 1) {
+
+            const auto& args = commands[0].args;
+
+            if (args[0] == "exit") {
+                break;
+            }
+
+            if (args[0] == "cd") {
+
+                if (args.size() < 2) {
+                    cerr << "cd: missing arguments\n";
+                }
+                else if (chdir(args[1].c_str()) == -1) {
+                    perror("cd");
+                }
+
+                continue;
+            }
+
+            if (args[0] == "pwd") {
+
+                char pwd[1024];
+
+                if (getcwd(pwd, sizeof(pwd)) == nullptr) {
+                    perror("pwd");
+                }
+                else {
+                    cout << pwd << endl;
+                }
+
+                continue;
+            }
+
+            if (args[0] == "help") {
+
+                cout << "Built-in commands:\n";
+                cout << "cd <directory> - Change directory\n";
+                cout << "pwd - Print working directory\n";
+                cout << "help - Display available commands\n";
+                cout << "exit - Exit shell\n";
+
+                cout << "\nSupported operators:\n";
+                cout << "|  - Pipeline\n";
+                cout << ">  - Output redirection\n";
+                cout << ">> - Append output\n";
+                cout << "<  - Input redirection\n";
+                cout << "2> - Error redirection\n";
+
+                continue;
+            }
         }
-        else {
-            perror("fork");
+
+        // 6. Create N-1 pipes
+        // For a single command, this vector is empty
+        vector<array<int, 2>> pipes(n - 1);
+        vector<pid_t> pids;
+
+        pids.reserve(n);
+
+        for (int i = 0; i < n - 1; i++) {
+
+            if (pipe(pipes[i].data()) == -1) {
+                perror("pipe");
+
+                // Close previously created pipes
+                for (int j = 0; j < i; j++) {
+                    close(pipes[j][0]);
+                    close(pipes[j][1]);
+                }
+
+                valid = false;
+                break;
+            }
+        }
+
+        if (!valid)
+            continue;
+
+        // 7. Create N child processes
+        for (int i = 0; i < n; i++) {
+
+            pid_t pid = fork();
+
+            if (pid == 0) {
+
+                // Connect stdin to previous pipe
+                if (i > 0) {
+
+                    if (dup2(pipes[i - 1][0],
+                             STDIN_FILENO) == -1) {
+
+                        perror("dup2");
+                        _exit(1);
+                    }
+                }
+
+                // Connect stdout to current pipe
+                if (i < n - 1) {
+
+                    if (dup2(pipes[i][1],
+                             STDOUT_FILENO) == -1) {
+
+                        perror("dup2");
+                        _exit(1);
+                    }
+                }
+
+                // Close all original pipe descriptors
+                for (int j = 0; j < n - 1; j++) {
+                    close(pipes[j][0]);
+                    close(pipes[j][1]);
+                }
+
+                // Apply command-specific redirections
+                // AFTER establishing pipe connections
+                for (const auto& re :
+                     commands[i].redirections) {
+
+                    int fd = open(re.pathname.c_str(),
+                                  re.flags, 0644);
+
+                    if (fd == -1) {
+                        perror("open");
+                        _exit(1);
+                    }
+
+                    if (dup2(fd, re.target_fd) == -1) {
+                        perror("dup2");
+                        _exit(1);
+                    }
+
+                    if (fd != re.target_fd &&
+                        close(fd) == -1) {
+
+                        perror("close");
+                        _exit(1);
+                    }
+                }
+
+                // Prepare arguments for execvp()
+                vector<char*> args;
+
+                for (auto& str : commands[i].args) {
+                    args.push_back(&str[0]);
+                }
+
+                args.push_back(nullptr);
+
+                // Execute command
+                execvp(args[0], args.data());
+
+                perror("execvp");
+                _exit(1);
+            }
+            else if (pid > 0) {
+
+                // Store successfully created child
+                pids.push_back(pid);
+            }
+            else {
+                perror("fork");
+                valid = false;
+                break;
+            }
+        }
+
+        // 8. Parent closes all pipe descriptors
+        for (int j = 0; j < n - 1; j++) {
+            close(pipes[j][0]);
+            close(pipes[j][1]);
+        }
+
+        // 9. Handle partial fork failure
+        if (!valid) {
+
+            for (pid_t pid : pids) {
+                kill(pid, SIGKILL);
+            }
+        }
+
+        // 10. Wait for all children
+        for (pid_t pid : pids) {
+
+            pid_t result;
+
+            do {
+                result = waitpid(pid, nullptr, 0);
+            } while (result == -1 && errno == EINTR);
+
+            if (result == -1) {
+                perror("waitpid");
+            }
         }
     }
 
